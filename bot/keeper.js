@@ -370,60 +370,37 @@ export async function aaveOf(st, owner, provider) {
 // 入れた時刻から後のこの記録を足し上げ、まだ回収していない分も足す。記録は state.json に覚えておき、次からは続きだけ読む。
 const FEES_TOPIC = ethers.id("FeesCollected(uint256,uint256,bool)");
 const FEES_IFACE = new ethers.Interface(["event FeesCollected(uint256 amount0, uint256 amount1, bool sentToOwner)"]);
-// 記録を少しずつ読み進める（公開の接続先は一度にたくさん読むと断られるので、1回に読む量と回数を絞る）。
-// 読み終わっていれば true。途中まで読んだ所は state.json に覚えておき、次はその続きから読む。
-export async function scanFees(v, provider, st, depAt, maxChunks = 5) {
-  const ts = Date.parse(depAt || "") / 1000;
-  if (!(ts > 0)) return false;
+// 手数料は、ロボットが自分で出した取引（毎朝の回収・範囲の置き直し）の控えから数える。
+// 公開の接続先は「記録を探す読み方」を断るため、探さずに済むこの方法にしている。
+// それより前の分は deposits.json の fees_base（記録サイトから一度だけ数えた合計と、その時刻 upTo）を使う。
+export function recordFees(v, st, rc) {
   const k = v.addr.toLowerCase();
-  st.feeScan ||= {};
-  let f = st.feeScan[k];
-  if (!f || f.depAt !== depAt) {
-    const top = await read(() => provider.getBlock("latest"));
-    // Base は 2 秒に 1 ブロック。少し手前（1時間分）から読み、時刻で入れる前の分を外す
-    const from = Math.max(0, top.number - Math.ceil((top.timestamp - ts) / 2) - 1800);
-    f = st.feeScan[k] = { depAt, next: from, raw0: "0", raw1: "0", step: 2000 };
+  let r0 = 0n, r1 = 0n;
+  for (const l of rc.logs || []) {
+    if (String(l.address).toLowerCase() !== k || l.topics?.[0] !== FEES_TOPIC) continue;
+    const e = FEES_IFACE.parseLog(l);
+    r0 += e.args.amount0; r1 += e.args.amount1;
   }
-  f.step ||= 2000;
-  const latest = await read(() => provider.getBlockNumber());
-  let chunks = 0;
-  try {
-    while (f.next <= latest && chunks < maxChunks) {
-      const to = Math.min(f.next + f.step - 1, latest);
-      let logs;
-      try {
-        logs = await read(() => provider.getLogs({ address: v.addr, topics: [FEES_TOPIC], fromBlock: f.next, toBlock: to }), 2);
-      } catch (e) {
-        // 断られたら、次からは読む幅を半分にする
-        if (f.step > 200) f.step = Math.floor(f.step / 2);
-        f.maxStep = f.step;
-        throw e;
-      }
-      for (const l of logs) {
-        const b = await read(() => provider.getBlock(l.blockNumber));
-        if (b.timestamp < ts) continue;
-        const e = FEES_IFACE.parseLog(l);
-        f.raw0 = (BigInt(f.raw0) + e.args.amount0).toString();
-        f.raw1 = (BigInt(f.raw1) + e.args.amount1).toString();
-      }
-      f.next = to + 1;
-      chunks++;
-      // うまく読めたら、次は少し広く読む（最大 10,000 ブロック）
-      if (f.step < (f.maxStep || 10000)) f.step = Math.min(f.maxStep || 10000, f.step * 2);
-      await sleep(300);
-    }
-  } finally {
-    saveState(st);
-  }
-  // 1分ほどの遅れは読み終わったものとみなす
-  return latest - f.next < 60;
+  if (r0 === 0n && r1 === 0n) return;
+  st.feeLog ||= {};
+  const f = (st.feeLog[k] ||= { items: [] });
+  if (f.items.some((x) => x.h === rc.hash)) return;
+  f.items.push({ h: rc.hash, at: new Date().toISOString(), r0: r0.toString(), r1: r1.toString() });
+  saveState(st);
 }
 
-// 入れた時刻から後に入った手数料（ETH の量で）。まだ読み終わっていなければ null
-export async function feesSince(v, provider, st, depAt) {
-  if (!(await scanFees(v, provider, st, depAt, 5))) return null;
-  const f = st.feeScan[v.addr.toLowerCase()];
-  let r0 = BigInt(f.raw0), r1 = BigInt(f.raw1);
+// 入れた時刻から後に入った手数料（ETH の量で）。最初の合計（fees_base）が無ければ null
+export async function feesSince(v, st) {
+  const k = v.addr.toLowerCase();
+  const dep = loadDeposits()[k] || {};
+  const base = dep.fees_base;
+  if (!base || !base.upTo) return null;
+  const upTo = Date.parse(base.upTo);
+  let r0 = BigInt(base.raw0 || "0"), r1 = BigInt(base.raw1 || "0");
+  for (const x of st.feeLog?.[k]?.items || []) {
+    if (Date.parse(x.at) <= upTo) continue;
+    r0 += BigInt(x.r0); r1 += BigInt(x.r1);
+  }
   // まだ回収していない手数料
   const pid = await read(() => v.vault.positionId());
   if (pid !== 0n) {
@@ -683,8 +660,7 @@ async function main() {
         if (save) state.lastTotal[v.addr.toLowerCase()] = p.all;
         // 本当に入った手数料と、値段の往復による損を分ける（読めなくても報告は止めない）
         try {
-          const dep = loadDeposits()[v.addr.toLowerCase()] || {};
-          const feeEth = await feesSince(v, provider, state, dep.at);
+          const feeEth = await feesSince(v, state);
           if (feeEth != null && nowJ && p.opYen != null) {
             p.feeYen = feeEth * nowJ;
             p.swingYen = p.opYen - p.feeYen;
@@ -759,6 +735,7 @@ async function main() {
     log(`[${v.name}] ${fnName} を送信しました: ${tx.hash}`);
     const rc = await tx.wait();
     if (rc.status !== 1) throw new Error(`${fnName} が失敗しました: ${tx.hash}`);
+    try { recordFees(v, state, rc); } catch (e) { log(`[${v.name}] 手数料の控えを数えられませんでした:`, shortErr(e)); }
     return rc;
   }
 
@@ -831,16 +808,6 @@ async function main() {
 
     // 1つの金庫で問題が起きても、他の金庫は止めない
     for (const v of vaults) {
-      // 手数料の記録がまだ読み終わっていなければ、見回りのついでに少しずつ読み進める（失敗しても次の見回りで続ける）
-      try {
-        const k = v.addr.toLowerCase(), dep = loadDeposits()[k] || {};
-        if (dep.at) {
-          const done = await scanFees(v, provider, state, dep.at, 3);
-          if (done && !state.feeScan[k].done) { state.feeScan[k].done = true; saveState(state); log(`[${v.name}] 手数料の記録を読み終わりました`); }
-        }
-      } catch (e) {
-        log(`[${v.name}] 手数料の記録の読み込みは次の見回りで続けます:`, shortErr(e));
-      }
       try {
         await checkVault(v);
         errors.set(v.addr, 0);
