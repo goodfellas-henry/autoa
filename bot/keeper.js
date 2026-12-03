@@ -31,6 +31,8 @@ const cfg = {
   collectHours: Number(process.env.COLLECT_FEES_EVERY_HOURS || 24),
   reportHours: Number(process.env.REPORT_EVERY_HOURS || 24),
   lowGasEth: Number(process.env.LOW_GAS_WARN_ETH || 0.0003),
+  // 値段が範囲の外に出てから、この分数のあいだ外にいたら置き直す（すぐ戻る小さな上下で置き直して損をしないため）
+  rebalanceWaitMin: Number(process.env.REBALANCE_WAIT_MIN ?? 120),
   discord: process.env.DISCORD_WEBHOOK_URL || "",
   expectedChainId: BigInt(process.env.CHAIN_ID || 8453),
   // 定期報告を送る時刻（日本時間の「時」。off にすると REPORT_EVERY_HOURS の間隔で送る）
@@ -740,9 +742,17 @@ async function main() {
   }
 
   async function checkVault(v) {
-    if (await read(() => v.vault.needsRebalance())) {
+    const k0 = v.addr.toLowerCase();
+    state.outSince ||= {};
+    const needs = await read(() => v.vault.needsRebalance());
+    if (!needs && state.outSince[k0]) { delete state.outSince[k0]; saveState(state); }
+    if (needs && !state.outSince[k0]) { state.outSince[k0] = Date.now(); saveState(state); log(`[${v.name}] 範囲の外に出ました。${cfg.rebalanceWaitMin}分待ってから置き直します`); }
+    const waited = needs && Date.now() - state.outSince[k0] >= cfg.rebalanceWaitMin * 60e3;
+    if (waited) {
       const before = await snapshot(v);
       const rc = await send(v, "rebalance");
+      delete state.outSince[k0];
+      saveState(state);
       const after = await snapshot(v);
       const no = NUM[vaults.indexOf(v)] || "";
       await notify({
