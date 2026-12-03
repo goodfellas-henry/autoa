@@ -33,6 +33,8 @@ const cfg = {
   lowGasEth: Number(process.env.LOW_GAS_WARN_ETH || 0.0003),
   // 値段が範囲の外に出てから、この分数のあいだ外にいたら置き直す（すぐ戻る小さな上下で置き直して損をしないため）
   rebalanceWaitMin: Number(process.env.REBALANCE_WAIT_MIN ?? 120),
+  // ETH が24時間の高値からこの%以上下がったら、Discord に知らせる
+  dropAlertPct: Number(process.env.DROP_ALERT_PCT || 7),
   discord: process.env.DISCORD_WEBHOOK_URL || "",
   expectedChainId: BigInt(process.env.CHAIN_ID || 8453),
   // 定期報告を送る時刻（日本時間の「時」。off にすると REPORT_EVERY_HOURS の間隔で送る）
@@ -551,9 +553,13 @@ export function summaryEmbed(title, list, st = null, opt = {}) {
     lines.push(`🏦 Aave の利息　${signedYen(a.interestYen)}`);
     if (Math.abs(a.fxYen) >= 1) lines.push(`💱 ドルと円の動きの分　${signedYen(a.fxYen)}`);
   }
+  // 金庫を使わずに、入れた ETH をそのまま持っていた場合との差（手数料＋往復の損）
+  lines.push("", `🆚 ETH をそのまま持っていた場合より　${mark(op, 0.5)} ${signedYen(op)}`);
   const pace = monthlyPace(list);
   if (pace && pace.perMonth > 0) {
     lines.push("", hasFee ? "**稼ぐペース（入った手数料）**" : "**稼ぐペース**", `1日 約${yenText(pace.perMonth / 30)} → 1か月で 約${yenText(pace.perMonth)}（金庫に入れたお金の ${pace.pct.toFixed(1)}%）`);
+    // 手数料だけのペースは多めに見えるので、往復の損を引いた本当の稼ぎも並べる（同じ期間なので割合で直す）
+    if (hasFee && fee > 0) lines.push(`往復の損を引いた本当の稼ぎは　1か月で 約${signedYen((pace.perMonth * op) / fee)}`);
     if (pace.days < 14) lines.push(`（始めて${Math.floor(pace.days)}日分からの目安です）`);
   }
   const withPrev = ok.filter((x) => x.p.prevYen != null);
@@ -807,6 +813,28 @@ async function main() {
 
   let collected = [];
   let reinvested = false;
+  async function checkDrop() {
+    const v = vaults.find((x) => x.quoteIsUsd);
+    if (!v || !(cfg.dropAlertPct > 0)) return;
+    const now = Date.now();
+    state.priceLog ||= [];
+    const last = state.priceLog[state.priceLog.length - 1];
+    if (last && now - last.t < 10 * 60e3) return;
+    const p = v.priceOf(await read(() => v.vault.currentTick()));
+    state.priceLog.push({ t: now, p });
+    state.priceLog = state.priceLog.filter((x) => now - x.t <= 24 * 3600e3);
+    const hi = Math.max(...state.priceLog.map((x) => x.p));
+    const drop = (1 - p / hi) * 100;
+    if (drop >= cfg.dropAlertPct && now - (state.lastDropAlert || 0) > 12 * 3600e3) {
+      state.lastDropAlert = now;
+      await notify(
+        `⚠️ ETH が急に下がっています：24時間の高値 $${Math.round(hi).toLocaleString("en-US")} → 今 $${Math.round(p).toLocaleString("en-US")}（−${drop.toFixed(1)}%）\n` +
+        `金庫①の中は、ほとんど ETH になっています。お金は金庫の中で安全です。守り（Aave）を増やすかどうかは Claude に相談してください。`
+      );
+    }
+    saveState(state);
+  }
+
   async function round() {
     await flushPending();
     collected = [];
@@ -831,6 +859,9 @@ async function main() {
         else log(`[${v.name}] エラー:`, msg);
       }
     }
+
+    // ETH の急落を見張る（10分に1回だけ値段を控え、24時間の高値から大きく下がったら知らせる）
+    try { await checkDrop(); } catch (e) { log("急落の確認:", shortErr(e)); }
 
     // 金庫に戻して再投資しただけなら、別のお知らせは出さず、毎日の報告に1行で書く
     if (collected.length && collected.every((t) => t.includes("金庫に保管"))) reinvested = true;
