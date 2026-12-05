@@ -750,10 +750,15 @@ async function main() {
   async function checkVault(v) {
     const k0 = v.addr.toLowerCase();
     state.outSince ||= {};
-    const needs = await read(() => v.vault.needsRebalance());
-    if (!needs && state.outSince[k0]) { delete state.outSince[k0]; saveState(state); }
-    if (needs && !state.outSince[k0]) { state.outSince[k0] = Date.now(); saveState(state); log(`[${v.name}] 範囲の外に出ました。${cfg.rebalanceWaitMin}分待ってから置き直します`); }
-    const waited = needs && Date.now() - state.outSince[k0] >= cfg.rebalanceWaitMin * 60e3;
+    // 「範囲の外にいる時間」は、値段と範囲だけで数える。
+    // needsRebalance() は値段が急に動いている間（平均値段とのずれが大きい間）も false を返すので、
+    // それで時間を数えると、下げ相場で待ち時間が何度もやり直しになり、いつまでも置き直さなくなる（12/5に起きた）。
+    const [pid0, paused0, inR0] = await readAll([() => v.vault.positionId(), () => v.vault.paused(), () => v.vault.inRange()]);
+    const out = pid0 !== 0n && !paused0 && !inR0;
+    if (!out && state.outSince[k0]) { delete state.outSince[k0]; saveState(state); }
+    if (out && !state.outSince[k0]) { state.outSince[k0] = Date.now(); saveState(state); log(`[${v.name}] 範囲の外に出ました。${cfg.rebalanceWaitMin}分待ってから置き直します`); }
+    // 待ち時間が過ぎたら、値段が落ち着いていて置き直せる時（needsRebalance）に置き直す
+    const waited = out && Date.now() - state.outSince[k0] >= cfg.rebalanceWaitMin * 60e3 && (await read(() => v.vault.needsRebalance()));
     if (waited) {
       const before = await snapshot(v);
       const rc = await send(v, "rebalance");
