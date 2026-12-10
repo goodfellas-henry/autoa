@@ -192,7 +192,7 @@
     return Math.max(2 * spacing, Math.round(raw / spacing) * spacing);
   }
   function nearestPct(width) {
-    const opts = [0.01, 0.02, 0.03, 0.05, 0.1];
+    const opts = [0.01, 0.02, 0.03, 0.05, 0.08, 0.1];
     let best = opts[0];
     for (const o of opts) if (Math.abs(widthTicks(o, info.spacing) - width) < Math.abs(widthTicks(best, info.spacing) - width)) best = o;
     return best.toFixed(2);
