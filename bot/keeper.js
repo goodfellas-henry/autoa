@@ -132,9 +132,9 @@ export async function notify(payload) {
     const list = loadPending();
     list.push({ at: new Date().toISOString(), payload });
     savePending(list.slice(-30));
-    return;
+    return true;
   }
-  await post(payload);
+  return await post(payload);
 }
 // 文字のお知らせをカードに直す（夜のまとめ用）
 const asEmbeds = (p, at) =>
@@ -154,18 +154,21 @@ export async function flushPending() {
 }
 
 async function post(payload) {
-  const body = typeof payload === "string" ? { content: payload.slice(0, 1900) } : payload;
+  // Discord は本文2000字まで。超えると丸ごと断られるので、少し手前で切る
+  const body = typeof payload === "string" ? { content: payload.slice(0, 1900) } : { ...payload, ...(payload.content ? { content: payload.content.slice(0, 1990) } : {}) };
   log(headOf(payload), body.embeds ? `（カード ${body.embeds.length} 枚）` : "");
-  if (!cfg.discord) return;
+  if (!cfg.discord) return true;
   try {
     const r = await fetch(cfg.discord, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ username: "AutoA", ...body }),
     });
-    if (!r.ok) log("Discord 通知に失敗:", r.status, (await r.text()).slice(0, 200));
+    if (!r.ok) { log("Discord 通知に失敗:", r.status, (await r.text()).slice(0, 200)); return false; }
+    return true;
   } catch (e) {
     log("Discord 通知に失敗:", e.message);
+    return false;
   }
 }
 
@@ -879,8 +882,7 @@ async function main() {
         ? jstHour() >= fixedHour && state.lastReportDay !== jstDay()
         : cfg.reportHours > 0 && Date.now() - lastReport > cfg.reportHours * 3600e3;
     if (due) {
-      lastReport = Date.now();
-      state.lastReportDay = jstDay();
+     try {
       const list = await gather({ save: true });
       const [y, m, d] = jstDay().split("-");
       // 動いている金庫が2つ以上のときだけ、金庫ごとのカードも付ける（空の金庫は出さない）
@@ -890,7 +892,12 @@ async function main() {
       sum.footer = footer(bal, list);
       // まとめは普通の文字で送る（コピーできるように）。金庫が2つ以上動いているときだけ、金庫ごとのカードを付ける
       const vaultCards = active.length > 1 ? active.map(vaultEmbed) : [];
-      await notify(vaultCards.length ? { content: asText(sum), embeds: vaultCards } : { content: asText(sum) });
+      const sent = await notify(vaultCards.length ? { content: asText(sum), embeds: vaultCards } : { content: asText(sum) });
+      if (!sent) throw new Error("Discord に送れませんでした");
+      lastReport = Date.now();
+      state.lastReportDay = jstDay();
+      state.reportFails = 0;
+      saveState(state);
       // 月の初めの報告では、先月のまとめも送る
       if (d === "01") {
         const prev = new Date(Date.UTC(Number(y), Number(m) - 2, 1)).toISOString().slice(0, 7);
@@ -913,6 +920,13 @@ async function main() {
       }
       recordDaily(state, jstDay(), list);
       saveState(state);
+     } catch (e) {
+      // 報告を作れなかった・送れなかった時は「今日の分は済み」にせず、次の見回りでやり直す
+      state.reportFails = (state.reportFails || 0) + 1;
+      log("毎日の報告を送れませんでした（次の見回りでやり直します）:", shortErr(e));
+      // 30回（約30分）続けて失敗したら、短いお知らせだけ送っておく
+      if (state.reportFails === 30) await notify(`⚠️ 今日の成績の報告がうまく作れません。ロボットはやり直しを続けています（${shortErr(e)}）`);
+     }
     }
   }
 
