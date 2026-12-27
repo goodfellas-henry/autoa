@@ -13,6 +13,8 @@
       router: "0x2626664c2603336E57B271c5C0b26F421741e481", // Uniswap SwapRouter02
       weth: "0x4200000000000000000000000000000000000006",
       usdc: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      dai: "0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb",
+      usdt: "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2",
       cbbtc: "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf",
     },
   };
@@ -28,12 +30,24 @@
     { fee: 3000, spacing: 60, label: "0.3%" },
     { fee: 10000, spacing: 200, label: "1%" },
   ];
+  // ドル同士（USDC と、もう1つのドル）。金庫の「weth」の席に USDC を入れて使う
+  const STABLES = ["dai", "usdt"];
+  const STABLE_WIDTHS = [
+    { t: 10, label: "標準（全体で約0.1%）" },
+    { t: 20, label: "広い（全体で約0.2%）" },
+    { t: 40, label: "もっと広い（全体で約0.4%）" },
+  ];
+  // ドル同士の安全設定：30分の平均から0.05%以上ずれている間は動かさない。手数料は金庫に貯めて再投資
+  const STABLE_PARAMS = { twap: 1800, dev: 5, interval: 600, feesToOwner: false };
+  const isUsd = (s) => /USD|^DAI$/i.test(s);
   const PAIR_NOTE = {
+    dai: "ドル同士（USDC と DAI）の組み合わせ。ETH の値動きは受けません。USDC を入れて使います。DAI の値段が1ドルから大きく外れた時は減ります。",
+    usdt: "ドル同士（USDC と USDT）の組み合わせ。ETH の値動きは受けません。USDC を入れて使います。USDT の値段が1ドルから大きく外れた時は減ります。",
     usdc: "ETH とドル（USDC）の組み合わせ。ETH が上がると USDC が増え、下がると ETH が増えます。",
     cbbtc: "BTC と ETH の組み合わせ。両方とも仮想通貨なので、仮想通貨全体が上がれば増え、下がれば減ります。2つは同じ方向に動きやすく、範囲から外れにくいのが特徴です。",
   };
 
-  const ERC20 = ["function decimals() view returns (uint8)", "function symbol() view returns (string)", "function balanceOf(address) view returns (uint256)"];
+  const ERC20 = ["function transfer(address,uint256) returns (bool)", "function decimals() view returns (uint8)", "function symbol() view returns (string)", "function balanceOf(address) view returns (uint256)"];
   const POOL = ["function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, uint8, bool)", "function liquidity() view returns (uint128)"];
   const FACTORY = ["function getPool(address, address, uint24) view returns (address)"];
   const NPM = [
@@ -71,6 +85,8 @@
   const usd = (n) => "$" + (n >= 1000 ? n.toLocaleString("en-US", { maximumFractionDigits: 0 }) : n.toFixed(2));
   const amt = (n, d = 6) => (Math.abs(n) < 1e-9 ? "0" : Math.abs(n) < 0.000001 ? n.toExponential(2) : Number(n.toFixed(d)).toString());
   const niceSym = (s) => (s === "WETH" ? "ETH" : s === "cbBTC" ? "BTC" : s);
+
+  const ethWidths = $("newWidth").innerHTML;
 
   // ------------------------------------------------------------ 状態
   let provider, signer, account, chainId, net, factory;
@@ -202,6 +218,7 @@
   // 表示用の価格：1 base あたりの quote
   const basePrice = (tick) => (info.baseIs0 ? p1per0FromTick(tick) : 1 / p1per0FromTick(tick));
   function fmtPrice(p) {
+    if (info.stable) return "$" + p.toFixed(4);
     return info.quoteIsUsd ? usd(p) : `${amt(p, p >= 100 ? 2 : 4)} ${info.quoteName}`;
   }
 
@@ -213,10 +230,13 @@
     const sel = $("newFee");
     sel.innerHTML = `<option value="">確認中…</option>`;
     if (!other) { sel.innerHTML = `<option value="">このネットワークでは使えません</option>`; return; }
+    const stable = STABLES.includes(otherKey);
+    $("newWidth").innerHTML = stable ? STABLE_WIDTHS.map((w) => `<option value="${w.t}">${w.label}</option>`).join("") : ethWidths;
     const found = [];
     for (const t of FEE_TIERS) {
+      if (stable && t.fee !== 100) continue; // ドル同士は 0.01% の両替所だけを使う
       try {
-        const p = await factory.getPool(net.weth, other, t.fee);
+        const p = await factory.getPool(stable ? net.usdc : net.weth, other, t.fee);
         if (p !== ethers.ZeroAddress) {
           const liq = await new ethers.Contract(p, POOL, provider).liquidity();
           found.push({ ...t, liq });
@@ -239,17 +259,22 @@
     const tier = FEE_TIERS.find((t) => t.fee === fee);
     if (!tier) return say("手数料の区分を選んでください。", "err");
     const otherKey = $("newPair").value;
-    const width = widthTicks(Number($("newWidth").value), tier.spacing);
+    const stable = STABLES.includes(otherKey);
+    const width = stable ? Number($("newWidth").value) : widthTicks(Number($("newWidth").value), tier.spacing);
     const cf = new ethers.ContractFactory(ART.abi, ART.bytecode, signer);
     let addr;
     const rc = await run("金庫の作成", async () => {
-      const c = await cf.deploy(net.npm, net.router, net.weth, net[otherKey], fee, keeper, width);
+      const c = await cf.deploy(net.npm, net.router, stable ? net.usdc : net.weth, net[otherKey], fee, keeper, width);
       addr = await c.getAddress();
       return c.deploymentTransaction();
     });
     if (rc && addr) {
       say(`金庫ができました。住所：<span class="mono">${addr}</span><br>ロボットの設定で使うので、控えておいてください。`, "ok");
       await openVault(addr);
+      if (stable) {
+        const s = STABLE_PARAMS;
+        await run("安全設定の保存（ドル同士用）", () => vault.setParams(width, s.twap, s.dev, s.interval, s.feesToOwner));
+      }
     }
   }
 
@@ -266,13 +291,14 @@
     const [dec0, dec1, sym0, sym1] = await Promise.all([c0.decimals(), c1.decimals(), c0.symbol(), c1.symbol()]);
     const wethIs0 = t0.toLowerCase() === wethAddr.toLowerCase();
     const otherSym = wethIs0 ? sym1 : sym0;
-    const quoteIsUsd = /USD/i.test(otherSym);
+    const stable = isUsd(sym0) && isUsd(sym1);
+    const quoteIsUsd = isUsd(otherSym);
     // USD の組み合わせ：ETH の価格をドルで表示。仮想通貨どうし：BTC の価格を ETH で表示。
-    const baseIs0 = quoteIsUsd ? wethIs0 : !wethIs0;
+    const baseIs0 = stable ? !wethIs0 : quoteIsUsd ? wethIs0 : !wethIs0;
     info = {
       addr, owner, t0, t1, c0, c1, fee: Number(fee), spacing: Number(spacing),
       dec0: Number(dec0), dec1: Number(dec1), sym0: niceSym(sym0), sym1: niceSym(sym1),
-      wethIs0, baseIs0, quoteIsUsd,
+      wethIs0, baseIs0, quoteIsUsd, stable, unit: stable ? "USDC" : "ETH",
       baseName: niceSym(baseIs0 ? sym0 : sym1),
       quoteName: niceSym(baseIs0 ? sym1 : sym0),
       pool: new ethers.Contract(poolAddr, POOL, provider),
@@ -292,6 +318,12 @@
       info.usdcDec = d0;
       info.usdcIs0 = net.usdc.toLowerCase() < net.weth.toLowerCase();
     }
+    $("setWidth").innerHTML = stable ? STABLE_WIDTHS.map((w) => `<option value="${w.t}">${w.label}</option>`).join("") : ethWidths;
+    $("startLbl").textContent = `入れる ${info.unit} の量`;
+    $("addLbl").textContent = `追加で入れる ${info.unit} の量`;
+    $("pEthLbl").textContent = `入れた ${info.unit} の量（合計）`;
+    for (const id of ["startAmt", "addAmt"]) { $(id).placeholder = stable ? "例：60" : "例：0.01"; $(id).step = stable ? "1" : "0.001"; }
+    show("unwrapWrap", !stable);
     saveVault(addr, `${info.pairLabel}・${(info.fee / 10000).toString()}%`);
     isOwner = owner.toLowerCase() === account.toLowerCase();
     $("createBox").open = false;
@@ -343,7 +375,20 @@
 
   // ETH の円の値段（CoinGecko（コインゲッコー）の無料の公開情報を使う）
   let jpyCache = { at: 0, v: null };
+  // 入れるお金（ETH、ドル同士の金庫では USDC）1枚の円の値段
+  let usdCache = { at: 0, v: null };
+  async function usdJpy() {
+    if (Date.now() - usdCache.at < 60e3 && usdCache.v) return usdCache.v;
+    for (const [url, pick] of [
+      ["https://api.coingecko.com/api/v3/simple/price?ids=usd-coin&vs_currencies=jpy", (j) => j?.["usd-coin"]?.jpy],
+      ["https://open.er-api.com/v6/latest/USD", (j) => j?.rates?.JPY],
+    ]) {
+      try { const v = pick(await (await fetch(url)).json()); if (v > 0) { usdCache = { at: Date.now(), v }; return v; } } catch (_) {}
+    }
+    return usdCache.v;
+  }
   async function jpyNow() {
+    if (info?.stable) return usdJpy();
     if (Date.now() - jpyCache.at < 60e3 && jpyCache.v) return jpyCache.v;
     try {
       const r = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=ethereum&vs_currencies=jpy");
@@ -362,11 +407,12 @@
   // 入れた時刻ちょうどの値段（前後1時間の値動きから一番近いものを使う）
   async function jpyAt(ts) {
     if (!(ts > 0)) return null;
-    const key = "jpyat:" + Math.round(ts / 60e3);
+    const coin = info?.stable ? "usd-coin" : "ethereum";
+    const key = (info?.stable ? "usdjpyat:" : "jpyat:") + Math.round(ts / 60e3);
     try { const c = Number(localStorage.getItem(key)); if (c > 0) return c; } catch (_) {}
     try {
       const from = Math.floor(ts / 1000) - 3600, to = Math.floor(ts / 1000) + 3600;
-      const r = await fetch(`https://api.coingecko.com/api/v3/coins/ethereum/market_chart/range?vs_currency=jpy&from=${from}&to=${to}`);
+      const r = await fetch(`https://api.coingecko.com/api/v3/coins/${coin}/market_chart/range?vs_currency=jpy&from=${from}&to=${to}`);
       const prices = (await r.json())?.prices || [];
       let best = null;
       for (const [t, v] of prices) if (v > 0 && (!best || Math.abs(t - ts) < Math.abs(best[0] - ts))) best = [t, v];
@@ -376,11 +422,12 @@
   }
   async function jpyOn(date) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) return null;
-    const key = "jpyhist:" + date;
+    const coin = info?.stable ? "usd-coin" : "ethereum";
+    const key = (info?.stable ? "usdjpyhist:" : "jpyhist:") + date;
     try { const c = Number(localStorage.getItem(key)); if (c > 0) return c; } catch (_) {}
     try {
       const [y, m, d] = date.split("-");
-      const r = await fetch(`https://api.coingecko.com/api/v3/coins/ethereum/history?date=${d}-${m}-${y}&localization=false`);
+      const r = await fetch(`https://api.coingecko.com/api/v3/coins/${coin}/history?date=${d}-${m}-${y}&localization=false`);
       const v = (await r.json())?.market_data?.current_price?.jpy;
       if (v > 0) { try { localStorage.setItem(key, String(v)); } catch (_) {} return v; }
     } catch (_) {}
@@ -396,27 +443,27 @@
     $("pDate").value = r?.date ?? "";
     $("pYen").value = r?.yen != null ? Math.round(r.yen) : "";
     if (!r || !(r.eth > 0)) {
-      set("pIn", "-"); set("pNow", `${amt(totalEth, 6)} ETH`); set("pGain", "-");
-      set("pNote", "入れた記録がありません。下の「入れた記録を直す」で、入れた ETH の量と日付を入れてください。");
+      set("pIn", "-"); set("pNow", `${amt(totalEth, 6)} ${info.unit}`); set("pGain", "-");
+      set("pNote", "入れた記録がありません。下の「入れた記録を直す」で、入れた " + info.unit + " の量と日付を入れてください。");
       return;
     }
     const nowJ = await jpyNow();
     const histJ = r.yen != null ? null : (await jpyAt(r.ts)) || (await jpyOn(r.date));
     const inYen = r.yen != null ? r.yen : histJ ? r.eth * histJ : null;
     const ethGain = totalEth - r.eth, pctEth = (ethGain / r.eth) * 100;
-    set("pIn", `${amt(r.eth, 6)} ETH${inYen != null ? `<br><small>${yen(inYen)}（${r.date}）</small>` : ""}`);
-    set("pNow", `${amt(totalEth, 6)} ETH${nowJ ? `<br><small>${yen(totalEth * nowJ)}（今の値段）</small>` : ""}`);
+    set("pIn", `${amt(r.eth, 6)} ${info.unit}${inYen != null ? `<br><small>${yen(inYen)}（${r.date}）</small>` : ""}`);
+    set("pNow", `${amt(totalEth, 6)} ${info.unit}${nowJ ? `<br><small>${yen(totalEth * nowJ)}（今の値段）</small>` : ""}`);
     if (nowJ && inYen != null) {
       const g = totalEth * nowJ - inYen, pct = (g / inYen) * 100;
       set("pGain", `<span class="${g >= 0 ? "up" : "down"}">${signedYen(g)}（${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%）</span>`);
       const opYen = ethGain * nowJ, priceYen = g - opYen;
       set("pNote",
-        `内訳：運用の成果 <b class="${opYen >= 0 ? "up" : "down"}">${signedYen(opYen)}</b>（ETH の量で ${ethGain >= 0 ? "+" : ""}${pctEth.toFixed(2)}%）` +
-        ` ／ ETH の値動き <b class="${priceYen >= 0 ? "up" : "down"}">${signedYen(priceYen)}</b><br>` +
-        `「運用の成果」は、ETH をそのまま持っていた場合と比べてどれだけ増えたかです。財布に届いた手数料（毎日数円）は含みません。`);
+        `内訳：運用の成果 <b class="${opYen >= 0 ? "up" : "down"}">${signedYen(opYen)}</b>（${info.unit} の量で ${ethGain >= 0 ? "+" : ""}${pctEth.toFixed(2)}%）` +
+        ` ／ ${info.stable ? "ドルと円の動き" : "ETH の値動き"} <b class="${priceYen >= 0 ? "up" : "down"}">${signedYen(priceYen)}</b><br>` +
+        `「運用の成果」は、${info.stable ? "ドル" : "ETH"} をそのまま持っていた場合と比べてどれだけ増えたかです。財布に届いた手数料（毎日数円）は含みません。`);
     } else {
-      set("pGain", `<span class="${ethGain >= 0 ? "up" : "down"}">${ethGain >= 0 ? "+" : ""}${amt(ethGain, 6)} ETH（${pctEth >= 0 ? "+" : ""}${pctEth.toFixed(2)}%）</span>`);
-      set("pNote", "円の値段を取得できなかったため、ETH の量だけで表示しています。少し待ってから「最新の状態に更新」を押してください。");
+      set("pGain", `<span class="${ethGain >= 0 ? "up" : "down"}">${ethGain >= 0 ? "+" : ""}${amt(ethGain, 6)} ${info.unit}（${pctEth >= 0 ? "+" : ""}${pctEth.toFixed(2)}%）</span>`);
+      set("pNote", "円の値段を取得できなかったため、" + info.unit + " の量だけで表示しています。少し待ってから「最新の状態に更新」を押してください。");
     }
   }
 
@@ -447,7 +494,7 @@
     }
     let i0 = Number(b0raw) / d0, i1 = Number(b1raw) / d1;
     const ethIdle = Number(ethers.formatEther(ethRaw)); // 金庫に残った ETH は WETH と同じ扱い
-    if (info.wethIs0) i0 += ethIdle; else i1 += ethIdle;
+    if (!info.stable) { if (info.wethIs0) i0 += ethIdle; else i1 += ethIdle; }
 
     const [pb, pq] = bq(p0, p1), [fb, fq] = bq(f0, f1), [ib, iq] = bq(i0, i1);
     const inQuote = (b, q) => b * price + q;
@@ -468,7 +515,7 @@
     }
     $("sTotal").textContent = totalText;
     // 金庫の中身を ETH の量に直す（ドルとの組み合わせはドル÷ETH の価格、仮想通貨どうしは元々 ETH 建て）
-    const totalEth = info.quoteIsUsd ? totalQ / price : totalQ;
+    const totalEth = info.quoteIsUsd && !info.stable ? totalQ / price : totalQ;
     info.lastPrice = price;
     showPerf(totalEth).catch(() => {});
 
@@ -503,8 +550,8 @@
       show("manageCard", has || i0 + i1 > 0);
       $("btnAdd").disabled = !has;
       $("btnCollect").disabled = !has;
-      $("startNote").textContent = `入れた ETH の半分を自動で ${info.wethIs0 ? info.sym1 : info.sym0} に交換し、今の価格を中心に預けます。交換で受け取る量が想定より 1% 以上少ない場合は自動で中止されます。`;
-      $("setWidth").value = nearestPct(Number(width));
+      $("startNote").textContent = info.stable ? `入れた USDC の一部を自動で ${info.wethIs0 ? info.sym1 : info.sym0} に交換し、今の価格を中心に預けます。MetaMask の確認は2回出ます（①金庫へ USDC を送る ②運用を始める）。交換で受け取る量が想定より 0.2% 以上少ない場合は自動で中止されます。` : `入れた ETH の半分を自動で ${info.wethIs0 ? info.sym1 : info.sym0} に交換し、今の価格を中心に預けます。交換で受け取る量が想定より 1% 以上少ない場合は自動で中止されます。`;
+      $("setWidth").value = info.stable ? String(STABLE_WIDTHS.reduce((a, b) => (Math.abs(b.t - Number(width)) < Math.abs(a.t - Number(width)) ? b : a)).t) : nearestPct(Number(width));
       $("setFees").value = feesToOwner ? "1" : "0";
       $("setInterval").value = Math.round(Number(interval) / 60);
       $("setTwap").value = Math.round(Number(twap) / 60);
@@ -531,11 +578,46 @@
 
   function readEth(id) {
     const v = $(id).value.trim();
-    if (!v || !(Number(v) > 0)) { say("ETH の量を入力してください。", "err"); return null; }
+    if (!v || !(Number(v) > 0)) { say(`${info.unit} の量を入力してください。`, "err"); return null; }
     return v;
   }
 
+  // ドル同士の金庫にお金を入れる：①足りない分の USDC を金庫へ送る ②必要な分だけ相手のドルに交換して預ける
+  async function putStable(id, isStart) {
+    const v = readEth(id); if (!v) return;
+    let want;
+    try { want = ethers.parseUnits(v, 6); } catch (_) { return say("USDC の量は小数点以下6けたまでで入れてください。", "err"); }
+    await refresh();
+    const usdc = new ethers.Contract(net.usdc, ERC20, signer);
+    const [mine, idle] = await Promise.all([usdc.balanceOf(account), usdc.balanceOf(info.addr)]);
+    // 始める時は、前回送っただけで止まっている分があれば差し引く（二重に送らない）
+    const send = isStart ? (idle >= want ? 0n : want - idle) : want;
+    if (mine < send) return say(`財布の USDC が足りません（あと ${ethers.formatUnits(send, 6)} USDC 必要、今 ${ethers.formatUnits(mine, 6)} USDC）。`, "err");
+    if (send > 0n) {
+      const ok = await run("① 金庫へ USDC を送る", () => usdc.transfer(info.addr, send));
+      if (!ok) return;
+    }
+    // 今の値段と範囲から、相手のドルがどれだけ必要かを計算する
+    const other = info.wethIs0 ? info.c1 : info.c0, dOther = info.wethIs0 ? info.dec1 : info.dec0;
+    const [slot, bU, bO, lo0, hi0, width] = await Promise.all([
+      info.pool.slot0(), usdc.balanceOf(info.addr), other.balanceOf(info.addr), vault.tickLower(), vault.tickUpper(), vault.rangeWidth(),
+    ]);
+    const sqrtP = Number(slot.sqrtPriceX96) / 2 ** 96, tick = Number(slot.tick);
+    const lo = isStart ? tick - Math.floor(Number(width) / 2) : Number(lo0), hi = isStart ? lo + Number(width) : Number(hi0);
+    const raw = amountsFor(1e18, sqrtP, lo, hi);
+    const rawU = info.wethIs0 ? raw[0] : raw[1], rawO = info.wethIs0 ? raw[1] : raw[0];
+    const p = sqrtP * sqrtP, oPerU = info.wethIs0 ? p : 1 / p; // USDC 1 あたりの相手の量（生の単位）
+    const share = rawO / oPerU / (rawO / oPerU + rawU);
+    const U = Number(bU), Ov = Number(bO) / oPerU;
+    const swapU = Math.max(0, Math.min(U, share * (U + Ov) - Ov));
+    const bps = Math.floor((swapU / U) * 10000);
+    const minOut = BigInt(Math.floor(((U * bps) / 10000) * oPerU * (1 - info.fee / 1e6) * 0.998));
+    const rc = await run(isStart ? "② 運用の開始" : "② 資金の追加", () => (isStart ? vault.start(bps, minOut) : vault.addFunds(bps, minOut)));
+    if (rc) { await addToRec(info.addr, Number(v)); await refresh().catch(() => {}); }
+  }
+
   async function start() {
+    if (info.stable) return putStable("startAmt", true);
     const v = readEth("startAmt"); if (!v) return;
     await refresh();
     const minOut = await minOutFor(Number(v));
@@ -544,6 +626,7 @@
   }
 
   async function addFunds() {
+    if (info.stable) return putStable("addAmt", false);
     const v = readEth("addAmt"); if (!v) return;
     await refresh();
     const minOut = await minOutFor(Number(v));
@@ -553,13 +636,13 @@
 
   async function exitAll() {
     if (!confirm("運用を止めて、中身をすべてあなたの財布へ送ります。よろしいですか？")) return;
-    const rc = await run("全額の引き出し", () => vault.exit($("unwrap").checked));
+    const rc = await run("全額の引き出し", () => vault.exit(!info.stable && $("unwrap").checked));
     // 全部引き出したら記録を0に戻す（次に入れたときに新しく数え直すため）
     if (rc) { saveRec(info.addr, { eth: 0, date: todayJst(), yen: 0 }); await refresh().catch(() => {}); }
   }
 
   async function saveParams() {
-    const width = widthTicks(Number($("setWidth").value), info.spacing);
+    const width = info.stable ? Number($("setWidth").value) : widthTicks(Number($("setWidth").value), info.spacing);
     const twap = Math.round(Number($("setTwap").value) * 60);
     const interval = Math.round(Number($("setInterval").value) * 60);
     const dev = await vault.maxTwapDeviation();
@@ -596,7 +679,7 @@
     const eth = Number($("pEth").value.replace(/,/g, ""));
     const date = $("pDate").value;
     const y = $("pYen").value.replace(/[,円\s]/g, "");
-    if (!(eth > 0)) return say("入れた ETH の量を数字で入れてください（例 0.01）。", "err");
+    if (!(eth > 0)) return say(`入れた ${info.unit} の量を数字で入れてください。`, "err");
     if (!date) return say("入れた日を選んでください。", "err");
     saveRec(info.addr, { eth, date, yen: y ? Number(y) : null });
     say("入れた記録を保存しました。", "ok");

@@ -104,6 +104,8 @@ export function amountsFor(L, sqrtP, tickLo, tickHi) {
 // ---------------------------------------------------------------- 便利関数
 const now = () => new Date().toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" });
 const log = (...a) => console.log(`[${now()}]`, ...a);
+const isUsd = (s) => /USD|^DAI$/i.test(s);
+const unitOf = (v) => (v.stable ? "USDC" : "ETH");
 const niceSym = (s) => (s === "WETH" ? "ETH" : s === "cbBTC" ? "BTC" : s);
 
 // ---------------------------------------------------------------- 夜間はお知らせを控える
@@ -211,10 +213,12 @@ async function prepareVault(addr, wallet, provider) {
   const [dec0, dec1, s0, s1] = await readAll([() => c0.decimals(), () => c1.decimals(), () => c0.symbol(), () => c1.symbol()]);
   const sym0 = niceSym(s0), sym1 = niceSym(s1);
   const wethIs0 = t0.toLowerCase() === weth.toLowerCase();
-  const quoteIsUsd = /USD/i.test(wethIs0 ? sym1 : sym0);
+  const quoteIsUsd = isUsd(wethIs0 ? sym1 : sym0);
   // ドルとの組み合わせ → ETH の価格をドルで。仮想通貨どうし → BTC 等の価格を ETH で。
-  const baseIs0 = quoteIsUsd ? wethIs0 : !wethIs0;
+  const baseIs0 = isUsd(s0) && isUsd(s1) ? !wethIs0 : quoteIsUsd ? wethIs0 : !wethIs0;
   const base = baseIs0 ? sym0 : sym1, quote = baseIs0 ? sym1 : sym0;
+  // ドル同士の金庫（USDC と DAI・USDT）。金庫の「weth」の席に USDC が入っていて、成績は USDC（ドル）の量で数える
+  const stable = isUsd(s0) && isUsd(s1);
   const D = Number(dec0) - Number(dec1);
   const priceOf = (tick) => {
     const p = Math.pow(1.0001, Number(tick)) * Math.pow(10, D);
@@ -225,6 +229,7 @@ async function prepareVault(addr, wallet, provider) {
   const v = {
     addr, vault, name, base, quote, quoteIsUsd, priceOf, lastCollect: Date.now(),
     c0, c1, dec0: Number(dec0), dec1: Number(dec1), wethIs0,
+    stable, unitDec: Number(wethIs0 ? dec0 : dec1),
     npm: new ethers.Contract(npmAddr, NPM_ABI, provider),
     pool: new ethers.Contract(poolAddr, POOL_ABI, provider),
   };
@@ -266,13 +271,14 @@ async function valueInEth(v, provider) {
       a0 += Number(r[0]); a1 += Number(r[1]);
     } catch (_) {}
   }
-  return toEth(v, a0, a1, sqrtP) + Number(ethers.formatEther(ethRaw));
+  return toEth(v, a0, a1, sqrtP) + (v.stable ? 0 : Number(ethers.formatEther(ethRaw)));
 }
 
-// token0/token1 の生の量を、今の価格で ETH の量に直す
+// token0/token1 の生の量を、今の価格で ETH の量に直す（ドル同士の金庫では USDC の量に直す）
 export function toEth(v, raw0, raw1, sqrtP) {
   const p = sqrtP * sqrtP; // 1 token0 あたりの token1（生の単位）
-  return v.wethIs0 ? (raw0 + raw1 / p) / 1e18 : (raw1 + raw0 * p) / 1e18;
+  const one = 10 ** (v.unitDec ?? 18);
+  return v.wethIs0 ? (raw0 + raw1 / p) / one : (raw1 + raw0 * p) / one;
 }
 
 // ---------------------------------------------------------------- 円での成績
@@ -437,7 +443,8 @@ export async function perfOf(v, totalEth, st, startEnv, nowJ) {
       saveState(st);
     }
   }
-  const start = Number(dep.eth) > 0 ? Number(dep.eth) : startEnv;
+  const depAmt = Number(v.stable ? dep.usdc : dep.eth);
+  const start = depAmt > 0 ? depAmt : startEnv;
   const sent = st.sentToOwnerEth?.[k] || 0;
   const all = totalEth + sent;
   const r = { all, start, sent, day: mdDay(dep.at), nowJ, depTs: Date.parse(dep.at || "") || null };
@@ -447,7 +454,7 @@ export async function perfOf(v, totalEth, st, startEnv, nowJ) {
     if (nowJ) {
       r.inYen = Number(dep.jpy) > 0 ? Number(dep.jpy) : null;
       if (r.inYen == null) {
-        const h = await jpyAt(st, Date.parse(dep.at || ""));
+        const h = await (v.stable ? usdJpyAt : jpyAt)(st, Date.parse(dep.at || ""));
         if (h) r.inYen = start * h;
       }
       if (r.inYen != null) {
@@ -508,16 +515,20 @@ export function monthStats(st, month, list, end = null) {
 }
 // 入れてからの「運用の成果」を1か月あたりに直した目安
 export function monthlyPace(list) {
-  let op = 0, inY = 0, days = Infinity;
+  // 金庫ごとに始めた日が違うので、1つずつ1か月あたりに直してから足す
+  let perMonth = 0, netPerMonth = 0, inY = 0, days = Infinity;
   for (const x of list) {
     const p = x.p;
     if (p?.opYen == null || !p.depTs) continue;
-    op += p.feeYen ?? p.opYen; inY += p.inYen;
-    days = Math.min(days, (Date.now() - p.depTs) / 864e5);
+    const d = (Date.now() - p.depTs) / 864e5;
+    if (!(d >= 1)) continue; // 始めて1日たっていない金庫は、まだ目安に入れない
+    perMonth += ((p.feeYen ?? p.opYen) / d) * 30;
+    netPerMonth += (p.opYen / d) * 30;
+    inY += p.inYen;
+    days = Math.min(days, d);
   }
-  if (!(inY > 0) || !(days >= 1)) return null;
-  const perMonth = (op / days) * 30;
-  return { perMonth, pct: (perMonth / inY) * 100, days };
+  if (!(inY > 0)) return null;
+  return { perMonth, netPerMonth, pct: (perMonth / inY) * 100, days };
 }
 
 // 全体のまとめのカード（ひと目で分かるように、一言まとめ→今のお金→内訳→ペース→金庫の様子の順）
@@ -525,13 +536,17 @@ export function monthlyPace(list) {
 export function summaryEmbed(title, list, st = null, opt = {}) {
   const ok = list.filter((x) => x.p?.gain != null);
   if (!ok.length) {
-    return { title, color: COLOR.gray, description: list.map((x) => `金庫${x.no} ${x.p ? `${x.p.all.toFixed(6)} ETH` : "計算できませんでした"}`).join("\n") + "\n（円の値段を取得できませんでした）" };
+    return { title, color: COLOR.gray, description: list.map((x) => `金庫${x.no} ${x.p ? `${x.p.all.toFixed(6)} ${unitOf(x.v)}` : "計算できませんでした"}`).join("\n") + "\n（円の値段を取得できませんでした）" };
   }
   const sum = (f) => ok.reduce((a, x) => a + (x.p[f] || 0), 0);
   const a = opt.aave?.inYen != null ? opt.aave : null;
   const vIn = sum("inYen"), vNow = sum("nowYen");
   const inY = vIn + (a ? a.inYen : 0), nowY = vNow + (a ? a.nowYen : 0);
-  const g = nowY - inY, pct = (g / inY) * 100, op = sum("opYen"), pr = sum("priceYen");
+  const g = nowY - inY, pct = (g / inY) * 100, op = sum("opYen");
+  // 値動きの分は、ETH の金庫（ETH の値動き）とドル同士の金庫（ドルと円の動き）で分ける
+  const part = (f, stable) => ok.reduce((t, x) => t + (!!x.v.stable === stable ? x.p[f] || 0 : 0), 0);
+  const hasEth = ok.some((x) => !x.v.stable), hasStable = ok.some((x) => x.v.stable);
+  const pr = part("priceYen", false), fx = part("priceYen", true) + (a ? a.fxYen : 0);
   // 本当に入った手数料が全部の金庫で分かる時だけ、手数料と往復の損を分けて出す
   const hasFee = ok.every((x) => x.p.feeYen != null);
   const fee = hasFee ? sum("feeYen") : null, swing = hasFee ? sum("swingYen") : null;
@@ -539,6 +554,7 @@ export function summaryEmbed(title, list, st = null, opt = {}) {
   // 一言まとめ
   if (hasFee && swing < -0.5 && fee + swing < -0.5) lines.push("手数料は入っています。ただ、値段の往復による損の方が今は大きく、その分マイナスです。");
   else if (!hasFee && op < -0.5) lines.push("手数料と値段の往復の差し引きが、今はマイナスです。");
+  else if (!hasEth) lines.push("手数料は順調に稼げています。");
   else if (pr < -0.5) lines.push("手数料は順調に稼げています。減っているのは、ETH の値段が下がった分です。");
   else lines.push("手数料も ETH の値段も、どちらもプラスです。");
   lines.push(
@@ -550,19 +566,19 @@ export function summaryEmbed(title, list, st = null, opt = {}) {
     ...(hasFee
       ? [`✅ 入った手数料　${signedYen(fee)}`, `🔄 値段の往復による${swing < 0 ? "損" : "差"}　${signedYen(swing)}`]
       : [`${op >= 0 ? "✅" : "🔻"} 手数料と往復の差し引き　${signedYen(op)}`]),
-    `${pr >= 0 ? "📈" : "📉"} ETH の値動きの分　${signedYen(pr)}`,
+    ...(hasEth ? [`${pr >= 0 ? "📈" : "📉"} ETH の値動きの分　${signedYen(pr)}`] : []),
   );
-  if (a) {
-    lines.push(`🏦 Aave の利息　${signedYen(a.interestYen)}`);
-    if (Math.abs(a.fxYen) >= 1) lines.push(`💱 ドルと円の動きの分　${signedYen(a.fxYen)}`);
-  }
+  if (a) lines.push(`🏦 Aave の利息　${signedYen(a.interestYen)}`);
+  if (Math.abs(fx) >= 1) lines.push(`💱 ドルと円の動きの分　${signedYen(fx)}`);
   // 金庫を使わずに、入れた ETH をそのまま持っていた場合との差（手数料＋往復の損）
-  lines.push("", `🆚 ETH をそのまま持っていた場合より　${mark(op, 0.5)} ${signedYen(op)}`);
+  const opEth = part("opYen", false), opUsd = part("opYen", true);
+  if (hasEth) lines.push("", `🆚 ETH をそのまま持っていた場合より　${mark(opEth, 0.5)} ${signedYen(opEth)}`);
+  if (hasStable) lines.push(...(hasEth ? [] : [""]), `💵 ドル同士の金庫　ドルをそのまま持っていた場合より　${mark(opUsd, 0.5)} ${signedYen(opUsd)}`);
   const pace = monthlyPace(list);
   if (pace && pace.perMonth > 0) {
     lines.push("", hasFee ? "**稼ぐペース（入った手数料）**" : "**稼ぐペース**", `1日 約${yenText(pace.perMonth / 30)} → 1か月で 約${yenText(pace.perMonth)}（金庫に入れたお金の ${pace.pct.toFixed(1)}%）`);
     // 手数料だけのペースは多めに見えるので、往復の損を引いた本当の稼ぎも並べる（同じ期間なので割合で直す）
-    if (hasFee && fee > 0) lines.push(`往復の損を引いた本当の稼ぎは　1か月で 約${signedYen((pace.perMonth * op) / fee)}`);
+    if (hasFee && fee > 0) lines.push(`往復の損を引いた本当の稼ぎは　1か月で 約${signedYen(pace.netPerMonth)}`);
     if (pace.days < 14) lines.push(`（始めて${Math.floor(pace.days)}日分からの目安です）`);
   }
   const withPrev = ok.filter((x) => x.p.prevYen != null);
@@ -601,13 +617,13 @@ export function vaultEmbed(x) {
   if (p?.gain != null) {
     lines.push(`今のお金 **${yenText(p.nowYen)}**（入れたお金 ${yenText(p.inYen)}）`);
     lines.push(`増えた金額 ${mark(p.gain, 0.5)} ${signedYen(p.gain)}（${pctText(p.pct)}）`);
-    lines.push(`運用の成果 ${mark(p.opYen, 0.5)} ${signedYen(p.opYen)}（ETH の量で ${pctText(p.pctEth)}）`);
+    lines.push(`運用の成果 ${mark(p.opYen, 0.5)} ${signedYen(p.opYen)}（${unitOf(v)} の量で ${pctText(p.pctEth)}）`);
     if (p.prevYen != null) lines.push(`前回の報告から ${mark(p.prevYen, 0.5)} ${signedYen(p.prevYen)}`);
   } else if (p?.start > 0) {
-    lines.push(`今 **${p.all.toFixed(6)} ETH**（入れた ${p.start} ETH）`);
+    lines.push(`今 **${p.all.toFixed(6)} ${unitOf(v)}**（入れた ${p.start} ${unitOf(v)}）`);
     lines.push(`増えた量 ${mark(p.pctEth, 0.05)} ${pctText(p.pctEth)}`);
   } else if (p) {
-    lines.push(`今 **${p.all.toFixed(6)} ETH**`);
+    lines.push(`今 **${p.all.toFixed(6)} ${unitOf(v)}**`);
   } else if (s.pid === 0n) {
     lines.push("空です（今は使っていません。成績の合計にも入れていません）");
   } else {
@@ -619,6 +635,7 @@ export function vaultEmbed(x) {
 }
 
 function priceText(v, n) {
+  if (v.stable) return `$${n.toFixed(4)}`; // ドル同士は細かい差しか動かないので4けたまで出す
   const t = n >= 100 ? n.toLocaleString("en-US", { maximumFractionDigits: 0 }) : fmt(n);
   return v.quoteIsUsd ? `$${t}` : `${t} ${v.quote}`;
 }
@@ -653,6 +670,13 @@ async function main() {
 
   const vaults = [];
   for (const a of cfg.vaults) vaults.push(await prepareVault(a, wallet, provider));
+  // 入れた記録（deposits.json）にだけある金庫も見る（サーバーの設定を書き換えずに金庫を足せるように）
+  for (const a of Object.keys(loadDeposits())) {
+    if (!ethers.isAddress(a) || cfg.vaults.some((x) => x.toLowerCase() === a)) continue;
+    // 足した金庫が読めなくても、元の金庫は止めない
+    try { vaults.push(await prepareVault(ethers.getAddress(a), wallet, provider)); }
+    catch (e) { await notify(`⚠️ 金庫 ${a} を読めませんでした。ほかの金庫はそのまま動かします（${shortErr(e)}）`); }
+  }
 
   const state = loadState();
   state.sentToOwnerEth ||= {};
@@ -660,10 +684,12 @@ async function main() {
 
   // 全金庫の状態と成績を集める。save: 「前回の報告」として記録する
   const gather = async ({ save = false } = {}) => {
-    const nowJ = await jpyNow();
+    const ethJ = await jpyNow();
+    const usdJ = vaults.some((v) => v.stable) ? await usdJpyNow() : null;
     const list = [];
     for (const [i, v] of vaults.entries()) {
       const s = await snapshot(v);
+      const nowJ = v.stable ? usdJ : ethJ;
       let p = null;
       // 空の金庫（運用していない）は成績に含めない
       if (s.pid !== 0n) try {
@@ -822,7 +848,7 @@ async function main() {
   let collected = [];
   let reinvested = false;
   async function checkDrop() {
-    const v = vaults.find((x) => x.quoteIsUsd);
+    const v = vaults.find((x) => x.quoteIsUsd && !x.stable);
     if (!v || !(cfg.dropAlertPct > 0)) return;
     const now = Date.now();
     state.priceLog ||= [];
@@ -912,7 +938,7 @@ async function main() {
             description: [
               `**増えた金額　${mark(ms.gain, 0.5)} ${signedYen(ms.gain)}**`,
               `├ 運用の成果　${mark(ms.op, 0.5)} ${signedYen(ms.op)}`,
-              `└ ETH の値動き　${mark(ms.gain - ms.op, 0.5)} ${signedYen(ms.gain - ms.op)}`,
+              `└ 値動き（ETH・ドルと円）　${mark(ms.gain - ms.op, 0.5)} ${signedYen(ms.gain - ms.op)}`,
               ...(pace ? ["", `入れてからの1か月あたりのペース　運用の成果 約 ${signedYen(pace.perMonth)}（月 ${pctText(pace.pct)}）`] : []),
             ].join("\n"),
           }] });
