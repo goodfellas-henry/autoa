@@ -235,7 +235,8 @@ async function prepareVault(addr, wallet, provider) {
   };
 
   log(`金庫 ${name}（手数料 ${Number(fee) / 10000}%）: ${addr}`);
-  if (keeperOnChain.toLowerCase() !== wallet.address.toLowerCase()) {
+  // 空の金庫は使っていないので、登録の注意は出さない
+  if (keeperOnChain.toLowerCase() !== wallet.address.toLowerCase() && (await read(() => vault.positionId())) !== 0n) {
     await notify(
       `⚠️ [${name}] この鍵は金庫のロボットとして登録されていません。\n登録中: ${keeperOnChain}\nこの鍵: ${wallet.address}\n操作画面の「ロボットを変更」で登録してください。`
     );
@@ -493,6 +494,8 @@ function baseOf(st, addr, month, p) {
     const b = st.daily[keys[i]]?.[addr];
     if (b) return { all: b.all, yen: b.yen };
   }
+  // その月より前から入れているのに記録が無い（ロボットを引っ越した直後など）なら、月の成績は出さない
+  if (depDay && depDay < `${month}-01`) return null;
   return { all: p.start, yen: p.inYen ?? null };
 }
 // 1つの月の成績（全金庫の合計）。end を省くと今の数字で計算する
@@ -506,7 +509,7 @@ export function monthStats(st, month, list, end = null) {
     if (p.depTs && new Date(p.depTs + 9 * 3600e3).toISOString().slice(0, 7) > month) continue;
     const b = baseOf(st, k, month, p);
     const e = end?.[k] || { all: p.all, yen: p.nowYen };
-    if (b.yen == null || e.yen == null) continue;
+    if (!b || b.yen == null || e.yen == null) continue;
     gain += e.yen - b.yen;
     op += (e.all - b.all) * p.nowJ;
     ok++;
