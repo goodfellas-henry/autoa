@@ -76,6 +76,8 @@ details summary{cursor:pointer;font-weight:600;padding:4px 0}
       <label>運用するペア</label>
       <select id="newPair">
         <option value="usdc">ETH / USDC（ドルとの組み合わせ）</option>
+        <option value="dai">ドル同士（USDC / DAI）</option>
+        <option value="usdt">ドル同士（USDC / USDT）</option>
         <option value="cbbtc">BTC / ETH（仮想通貨どうし）</option>
       </select>
       <label>手数料の区分（使えるものだけ表示されます）</label>
@@ -111,7 +113,7 @@ details summary{cursor:pointer;font-weight:600;padding:4px 0}
       <div class="note" id="pNote"></div>
       <details id="pEdit">
         <summary>入れた記録を直す</summary>
-        <label for="pEth">入れた ETH の量（合計）</label>
+        <label for="pEth" id="pEthLbl">入れた ETH の量（合計）</label>
         <input id="pEth" inputmode="decimal" placeholder="例 0.01">
         <label for="pDate">入れた日</label>
         <input id="pDate" type="date">
@@ -136,7 +138,7 @@ details summary{cursor:pointer;font-weight:600;padding:4px 0}
   <!-- 操作 -->
   <div class="card hidden ownerOnly" id="startCard">
     <h2>運用を始める</h2>
-    <label>入れる ETH の量</label>
+    <label id="startLbl">入れる ETH の量</label>
     <input id="startAmt" type="number" min="0" step="0.001" placeholder="例：0.01">
     <div class="note" id="startNote">入れた ETH の半分を自動で相手の通貨に交換し、今の価格を中心に預けます。交換で受け取る量が想定より 1% 以上少ない場合は自動で中止されます。</div>
     <button id="btnStart">運用を始める</button>
@@ -144,11 +146,11 @@ details summary{cursor:pointer;font-weight:600;padding:4px 0}
 
   <div class="card hidden ownerOnly" id="manageCard">
     <h2>操作</h2>
-    <label>追加で入れる ETH の量</label>
+    <label id="addLbl">追加で入れる ETH の量</label>
     <input id="addAmt" type="number" min="0" step="0.001" placeholder="例：0.01">
     <button class="sec" id="btnAdd">資金を追加する</button>
     <button class="sec" id="btnCollect">手数料を今すぐ回収する</button>
-    <label style="margin-top:16px"><input type="checkbox" id="unwrap" checked style="width:auto"> WETH は ETH に戻して受け取る</label>
+    <label style="margin-top:16px" id="unwrapWrap"><input type="checkbox" id="unwrap" checked style="width:auto"> WETH は ETH に戻して受け取る</label>
     <button class="danger" id="btnExit">全部引き出して終了する</button>
     <div class="note">「全部引き出す」は運用を止め、中身をすべてあなたの財布へ送ります。</div>
   </div>
